@@ -1,0 +1,76 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: birds
+      POSTGRES_USER: birds
+      POSTGRES_PASSWORD: birds
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U birds -d birds" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  parser:
+    build: ./dataset-parser/parser
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./dataset:/app/dataset
+    environment:
+      DB_URL: postgresql://birds:birds@db:5432/birds
+      PHOTOS_DIR: /app/dataset
+      PHOTOS_PER_SPECIES: "300"
+    command: python main.py
+
+  trainer-cpu:
+    build:
+      context: ./trainer
+      dockerfile: Dockerfile.cpu
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - '8001:8001'
+    volumes:
+      - ./dataset:/app/dataset
+      - ./models:/app/models
+    env_file:
+      - ./trainer/.env
+    restart: unless-stopped
+
+  trainer-gpu:
+    build:
+      context: ./trainer
+      dockerfile: Dockerfile.gpu
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - '8002:8001'
+    volumes:
+      - ./dataset:/app/dataset
+      - ./models:/app/models
+      - trainer_cache:/app/.cache
+    env_file:
+      - ./trainer/.env
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [ gpu ]
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  trainer_cache:
