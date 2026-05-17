@@ -45,6 +45,10 @@ def _start_training(device_str: str, body: TrainRequest) -> TrainStartResponse:
         lr=body.lr,
         val_split=body.val_split,
         num_classes=num_classes,
+        test_split=body.test_split,
+        image_size=body.image_size,
+        augment=body.augment,
+        early_stopping_patience=body.early_stopping_patience,
     )
 
     # Запускаємо тренування як asyncio Task (фоново)
@@ -56,6 +60,11 @@ def _start_training(device_str: str, body: TrainRequest) -> TrainStartResponse:
             batch_size=body.batch_size,
             lr=body.lr,
             val_split=body.val_split,
+            test_split=body.test_split,
+            image_size=body.image_size,
+            augment=body.augment,
+            early_stopping_patience=body.early_stopping_patience,
+            early_stopping_min_delta=body.early_stopping_min_delta,
         )
     )
     register_task(run_id, task)

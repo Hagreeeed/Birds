@@ -1,0 +1,18 @@
+from pydantic import BaseModel
+
+
+class PredictionItem(BaseModel):
+    rank: int
+    class_index: int
+    species_id: int
+    name: str | None = None
+    common_name: str | None = None
+    probability: float
+
+
+class PredictResponse(BaseModel):
+    run_id: int
+    model_path: str
+    mapping_path: str
+    image_size: int
+    predictions: list[PredictionItem]

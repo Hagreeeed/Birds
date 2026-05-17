@@ -46,8 +46,12 @@ CREATE TABLE IF NOT EXISTS training_runs (
     batch_size INT,
     learning_rate FLOAT,
     val_split FLOAT,
+    test_split FLOAT,
     model_name VARCHAR(100),        -- 'efficientnetv2_s'
     num_classes INT,
+    image_size INT,
+    augment BOOLEAN,
+    early_stopping_patience INT,
 
     -- Пристрій і помилки
     device VARCHAR(10),                    -- 'cpu' або 'cuda'
@@ -58,6 +62,14 @@ CREATE TABLE IF NOT EXISTS training_runs (
     best_epoch INT,
     model_path TEXT,                
     mapping_path TEXT,              
+    charts_path TEXT,
+    stopped_early BOOLEAN DEFAULT FALSE,
+    test_loss FLOAT,
+    test_accuracy FLOAT,
+    test_top5_accuracy FLOAT,
+    test_precision FLOAT,
+    test_recall FLOAT,
+    test_f1 FLOAT,
 
     status VARCHAR(20) DEFAULT 'running'  -- running / done / failed
 );
@@ -68,7 +80,13 @@ CREATE TABLE IF NOT EXISTS training_epochs (
     run_id INT REFERENCES training_runs(id) ON DELETE CASCADE,
     epoch INT,
     train_loss FLOAT,
+    train_accuracy FLOAT,
     val_loss FLOAT,
     val_accuracy FLOAT,
+    val_top5_accuracy FLOAT,
+    val_precision FLOAT,
+    val_recall FLOAT,
+    val_f1 FLOAT,
+    learning_rate FLOAT,
     created_at TIMESTAMP DEFAULT NOW()
 );
