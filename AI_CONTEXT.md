@@ -2,6 +2,26 @@
 
 This file is the fast entrypoint for future AI agents working in this repo. Read this before scanning the whole codebase.
 
+## Latest Transfer State
+
+Current best practical model is `run_id=10`:
+
+- `tf_efficientnetv2_s`
+- top 150 active species
+- stratified train/validation/test split
+- test accuracy: `0.817316328363571`
+- test top-5 accuracy: `0.9355128435423029`
+- test F1: `0.8170244284188651`
+- model: `models/model_20260518_074632.pth`
+- mapping: `models/mapping_20260518_074632.pth`
+- diagnostics:
+  - `models/charts_20260518_074632.png`
+  - `models/confusion_20260518_074632.csv`
+  - `models/per_class_20260518_074632.csv`
+  - `models/predictions_20260518_074632.csv`
+
+For laptop restoration, read `LAPTOP_AGENT_SETUP.md`. Git does not include `dataset/`, `models/`, `backups/`, or local `trainer/.env`; copy those manually. Create a fresh DB dump as `backups/birds_latest.dump` before transferring.
+
 ## Project Shape
 
 The repo contains two Dockerized services plus Postgres:

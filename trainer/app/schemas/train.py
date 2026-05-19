@@ -14,6 +14,7 @@ class TrainRequest(BaseModel):
     test_split: float = Field(default=0.15,   gt=0.0, lt=0.5)
     image_size: int   = Field(default=224,    ge=128, le=512)
     augment:    bool  = True
+    sample_fraction: float = Field(default=1.0, gt=0.0, le=1.0)
     early_stopping_patience: int = Field(default=5, ge=0, le=100)
     early_stopping_min_delta: float = Field(default=0.0, ge=0.0, lt=1.0)
 

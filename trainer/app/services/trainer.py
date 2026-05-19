@@ -1,8 +1,10 @@
 import os
+import random
+import csv
 import torch
 import torch.nn as nn
 import timm
-from torch.utils.data import DataLoader, Subset, random_split
+from torch.utils.data import DataLoader, Subset
 from datetime import datetime
 from app.core.config import get_settings
 import logging
@@ -52,7 +54,7 @@ class BirdDataset(Dataset):
     Адаптовано під існуючу схему БД:
     photos → observations (через observation_id) → species (через species_name = name).
     """
-    def __init__(self, db_url: str, photos_dir: str, transform=None):
+    def __init__(self, db_url: str, photos_dir: str, transform=None, sample_fraction: float = 1.0):
         self.photos_dir = photos_dir
         self.transform  = transform
 
@@ -67,18 +69,36 @@ class BirdDataset(Dataset):
             WHERE p.downloaded = TRUE
               AND s.is_active = TRUE
               AND p.local_path IS NOT NULL
-            ORDER BY s.id
+            ORDER BY s.id, p.id
         """)
         rows = cur.fetchall()
         conn.close()
 
+        if sample_fraction < 1.0:
+            rng = random.Random(42)
+            by_species = {}
+            for row in rows:
+                by_species.setdefault(row[1], []).append(row)
+            sampled_rows = []
+            for species_rows in by_species.values():
+                keep_count = max(1, int(len(species_rows) * sample_fraction))
+                sampled_rows.extend(rng.sample(species_rows, keep_count))
+            rows = sorted(sampled_rows, key=lambda row: (row[1], row[0]))
+
         species_ids         = sorted(set(r[1] for r in rows))
         self.class_to_idx   = {sid: idx for idx, sid in enumerate(species_ids)}
         self.idx_to_species = {idx: sid for sid, idx in self.class_to_idx.items()}
-        self.samples        = [
-            (os.path.join(photos_dir, row[0]), self.class_to_idx[row[1]])
-            for row in rows
-        ]
+        self.samples = []
+        skipped_missing = 0
+        for row in rows:
+            path = os.path.join(photos_dir, row[0])
+            if not os.path.exists(path):
+                skipped_missing += 1
+                continue
+            self.samples.append((path, self.class_to_idx[row[1]]))
+
+        if skipped_missing:
+            logger.warning('Skipped %s DB photo rows with missing local files', skipped_missing)
 
     def __len__(self):       return len(self.samples)
     def __getitem__(self, i):
@@ -103,6 +123,50 @@ class TransformedSubset(Dataset):
         return self.transform(img), label
 
 
+class EvaluationSubset(Dataset):
+    def __init__(self, subset: Subset, transform):
+        self.subset = subset
+        self.transform = transform
+
+    def __len__(self): return len(self.subset)
+
+    def __getitem__(self, i):
+        path, label = self.subset.dataset.samples[self.subset.indices[i]]
+        img = Image.open(path).convert('RGB')
+        return self.transform(img), label, path
+
+
+def _stratified_split(dataset: BirdDataset, val_split: float, test_split: float, seed: int = 42):
+    rng = random.Random(seed)
+    by_class = {}
+    for idx, (_, label) in enumerate(dataset.samples):
+        by_class.setdefault(label, []).append(idx)
+
+    train_indices = []
+    val_indices = []
+    test_indices = []
+    for label, indices in by_class.items():
+        rng.shuffle(indices)
+        n = len(indices)
+        val_count = max(1, int(n * val_split))
+        test_count = max(1, int(n * test_split))
+        if val_count + test_count >= n:
+            raise ValueError(f'Not enough photos for stratified split in class {label}: {n}')
+
+        val_indices.extend(indices[:val_count])
+        test_indices.extend(indices[val_count:val_count + test_count])
+        train_indices.extend(indices[val_count + test_count:])
+
+    rng.shuffle(train_indices)
+    rng.shuffle(val_indices)
+    rng.shuffle(test_indices)
+    return (
+        Subset(dataset, train_indices),
+        Subset(dataset, val_indices),
+        Subset(dataset, test_indices),
+    )
+
+
 # --- DB helpers ---
 
 def _ensure_training_schema(db_url):
@@ -113,9 +177,13 @@ def _ensure_training_schema(db_url):
             ADD COLUMN IF NOT EXISTS test_split FLOAT,
             ADD COLUMN IF NOT EXISTS image_size INT,
             ADD COLUMN IF NOT EXISTS augment BOOLEAN,
+            ADD COLUMN IF NOT EXISTS sample_fraction FLOAT,
             ADD COLUMN IF NOT EXISTS early_stopping_patience INT,
             ADD COLUMN IF NOT EXISTS stopped_early BOOLEAN DEFAULT FALSE,
             ADD COLUMN IF NOT EXISTS charts_path TEXT,
+            ADD COLUMN IF NOT EXISTS confusion_path TEXT,
+            ADD COLUMN IF NOT EXISTS per_class_metrics_path TEXT,
+            ADD COLUMN IF NOT EXISTS predictions_path TEXT,
             ADD COLUMN IF NOT EXISTS test_loss FLOAT,
             ADD COLUMN IF NOT EXISTS test_accuracy FLOAT,
             ADD COLUMN IF NOT EXISTS test_top5_accuracy FLOAT,
@@ -139,7 +207,7 @@ def _ensure_training_schema(db_url):
 def _create_run(
     db_url, device, epochs, batch_size, lr, val_split, num_classes,
     test_split=0.15, image_size=DEFAULT_IMAGE_SIZE, augment=True,
-    early_stopping_patience=5,
+    sample_fraction=1.0, early_stopping_patience=5,
 ) -> int:
     _ensure_training_schema(db_url)
     conn = psycopg2.connect(db_url)
@@ -148,12 +216,12 @@ def _create_run(
         INSERT INTO training_runs
             (device, epochs, batch_size, learning_rate,
              val_split, test_split, model_name, num_classes, image_size, augment,
-             early_stopping_patience, status)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'running')
+             sample_fraction, early_stopping_patience, status)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'running')
         RETURNING id
     """, (
         device, epochs, batch_size, lr, val_split, test_split, MODEL_NAME,
-        num_classes, image_size, augment, early_stopping_patience,
+        num_classes, image_size, augment, sample_fraction, early_stopping_patience,
     ))
     run_id = cur.fetchone()[0]
     conn.commit()
@@ -180,8 +248,9 @@ def _save_epoch(db_url, run_id, epoch, metrics):
 
 def _finish_run(
     db_url, run_id, best_acc, best_epoch, model_path, mapping_path, charts_path,
-    stopped_early, test_metrics,
+    stopped_early, test_metrics, eval_artifacts=None,
 ):
+    eval_artifacts = eval_artifacts or {}
     conn = psycopg2.connect(db_url)
     cur  = conn.cursor()
     cur.execute("""
@@ -192,6 +261,9 @@ def _finish_run(
             model_path        = %s,
             mapping_path      = %s,
             charts_path       = %s,
+            confusion_path    = %s,
+            per_class_metrics_path = %s,
+            predictions_path  = %s,
             stopped_early     = %s,
             test_loss         = %s,
             test_accuracy     = %s,
@@ -202,7 +274,11 @@ def _finish_run(
             status            = 'done'
         WHERE id = %s
     """, (
-        best_acc, best_epoch, model_path, mapping_path, charts_path, stopped_early,
+        best_acc, best_epoch, model_path, mapping_path, charts_path,
+        eval_artifacts.get('confusion_path'),
+        eval_artifacts.get('per_class_metrics_path'),
+        eval_artifacts.get('predictions_path'),
+        stopped_early,
         test_metrics['loss'], test_metrics['accuracy'], test_metrics['top5_accuracy'],
         test_metrics['precision'], test_metrics['recall'], test_metrics['f1'],
         run_id,
@@ -254,6 +330,22 @@ def _classification_metrics(all_preds, all_labels, num_classes):
     )
 
 
+def _species_lookup(db_url):
+    conn = psycopg2.connect(db_url)
+    cur = conn.cursor()
+    cur.execute("SELECT id, name, common_name, common_name_ua FROM species")
+    lookup = {
+        row[0]: {
+            'name': row[1],
+            'common_name': row[2],
+            'common_name_ua': row[3],
+        }
+        for row in cur.fetchall()
+    }
+    conn.close()
+    return lookup
+
+
 def _evaluate_model(model, loader, criterion, device, num_classes):
     model.eval()
     total_loss = correct = top5_correct = total = 0
@@ -281,6 +373,147 @@ def _evaluate_model(model, loader, criterion, device, num_classes):
         'loss': total_loss / len(loader) if len(loader) > 0 else 0.0,
         'accuracy': correct / total if total > 0 else 0.0,
         'top5_accuracy': top5_correct / total if total > 0 else 0.0,
+        'precision': precision,
+        'recall': recall,
+        'f1': f1,
+    }
+
+
+def _save_detailed_evaluation(
+    model, loader, criterion, device, dataset, db_url,
+    confusion_path, per_class_path, predictions_path, top_k=5,
+):
+    model.eval()
+    species_lookup = _species_lookup(db_url)
+    k = min(top_k, dataset.num_classes)
+    confusion = [[0 for _ in range(dataset.num_classes)] for _ in range(dataset.num_classes)]
+    class_stats = [
+        {'support': 0, 'tp': 0, 'predicted': 0}
+        for _ in range(dataset.num_classes)
+    ]
+    total_loss = correct = topk_correct = total = 0
+    prediction_rows = []
+
+    with torch.no_grad():
+        for images, labels, paths in loader:
+            images, labels = images.to(device), labels.to(device)
+            out = model(images)
+            probs = torch.softmax(out, dim=1)
+            total_loss += criterion(out, labels).item()
+            preds = out.max(1)[1]
+            top_probs, top_indices = probs.topk(k, dim=1)
+
+            correct += preds.eq(labels).sum().item()
+            topk_correct += top_indices.eq(labels.view(-1, 1)).sum().item()
+            total += labels.size(0)
+
+            for i in range(labels.size(0)):
+                true_idx = int(labels[i].item())
+                pred_idx = int(preds[i].item())
+                confidence = float(probs[i, pred_idx].item())
+                true_species_id = dataset.idx_to_species[true_idx]
+                pred_species_id = dataset.idx_to_species[pred_idx]
+
+                confusion[true_idx][pred_idx] += 1
+                class_stats[true_idx]['support'] += 1
+                class_stats[pred_idx]['predicted'] += 1
+                if true_idx == pred_idx:
+                    class_stats[true_idx]['tp'] += 1
+
+                top_items = []
+                for rank, (prob, class_idx) in enumerate(
+                    zip(top_probs[i].cpu().tolist(), top_indices[i].cpu().tolist()),
+                    start=1,
+                ):
+                    species_id = dataset.idx_to_species[int(class_idx)]
+                    info = species_lookup.get(species_id, {})
+                    top_items.append(
+                        f"{rank}:{species_id}:{info.get('name', '')}:{prob:.6f}"
+                    )
+
+                true_info = species_lookup.get(true_species_id, {})
+                pred_info = species_lookup.get(pred_species_id, {})
+                prediction_rows.append({
+                    'path': paths[i],
+                    'true_class_idx': true_idx,
+                    'true_species_id': true_species_id,
+                    'true_name': true_info.get('name', ''),
+                    'true_common_name': true_info.get('common_name', ''),
+                    'true_common_name_ua': true_info.get('common_name_ua', ''),
+                    'pred_class_idx': pred_idx,
+                    'pred_species_id': pred_species_id,
+                    'pred_name': pred_info.get('name', ''),
+                    'pred_common_name': pred_info.get('common_name', ''),
+                    'pred_common_name_ua': pred_info.get('common_name_ua', ''),
+                    'confidence': confidence,
+                    'correct': true_idx == pred_idx,
+                    'true_in_top_k': true_idx in [int(x) for x in top_indices[i].cpu().tolist()],
+                    'top_k': '|'.join(top_items),
+                })
+
+    with open(confusion_path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['true_class_idx', 'true_species_id', 'pred_class_idx', 'pred_species_id', 'count'])
+        for true_idx, row in enumerate(confusion):
+            for pred_idx, count in enumerate(row):
+                if count:
+                    writer.writerow([
+                        true_idx, dataset.idx_to_species[true_idx],
+                        pred_idx, dataset.idx_to_species[pred_idx],
+                        count,
+                    ])
+
+    with open(per_class_path, 'w', newline='', encoding='utf-8') as f:
+        fieldnames = [
+            'class_idx', 'species_id', 'name', 'common_name', 'common_name_ua',
+            'support', 'predicted', 'tp', 'precision', 'recall', 'f1',
+        ]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for class_idx, stats in enumerate(class_stats):
+            species_id = dataset.idx_to_species[class_idx]
+            info = species_lookup.get(species_id, {})
+            precision = stats['tp'] / stats['predicted'] if stats['predicted'] else 0.0
+            recall = stats['tp'] / stats['support'] if stats['support'] else 0.0
+            f1 = (
+                2 * precision * recall / (precision + recall)
+                if (precision + recall) > 0 else 0.0
+            )
+            writer.writerow({
+                'class_idx': class_idx,
+                'species_id': species_id,
+                'name': info.get('name', ''),
+                'common_name': info.get('common_name', ''),
+                'common_name_ua': info.get('common_name_ua', ''),
+                'support': stats['support'],
+                'predicted': stats['predicted'],
+                'tp': stats['tp'],
+                'precision': precision,
+                'recall': recall,
+                'f1': f1,
+            })
+
+    with open(predictions_path, 'w', newline='', encoding='utf-8') as f:
+        fieldnames = [
+            'path', 'true_class_idx', 'true_species_id', 'true_name',
+            'true_common_name', 'true_common_name_ua', 'pred_class_idx',
+            'pred_species_id', 'pred_name', 'pred_common_name',
+            'pred_common_name_ua', 'confidence', 'correct',
+            'true_in_top_k', 'top_k',
+        ]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(prediction_rows)
+
+    precision, recall, f1 = _classification_metrics(
+        [row['pred_class_idx'] for row in prediction_rows],
+        [row['true_class_idx'] for row in prediction_rows],
+        dataset.num_classes,
+    )
+    return {
+        'loss': total_loss / len(loader) if len(loader) > 0 else 0.0,
+        'accuracy': correct / total if total > 0 else 0.0,
+        'top5_accuracy': topk_correct / total if total > 0 else 0.0,
         'precision': precision,
         'recall': recall,
         'f1': f1,
@@ -338,6 +571,7 @@ async def run_training(
     test_split: float = 0.15,
     image_size: int = DEFAULT_IMAGE_SIZE,
     augment: bool = True,
+    sample_fraction: float = 1.0,
     early_stopping_patience: int = 5,
     early_stopping_min_delta: float = 0.0,
 ):
@@ -352,25 +586,19 @@ async def run_training(
         train_transform, val_transform = build_transforms(image_size=image_size, augment=augment)
 
         # Dataset
-        full_ds  = BirdDataset(db_url, settings.photos_dir)
-        val_size = int(len(full_ds) * val_split)
-        test_size = int(len(full_ds) * test_split)
-        train_size = len(full_ds) - val_size - test_size
-        if train_size <= 0 or val_size <= 0 or test_size <= 0:
-            raise ValueError('Недостатньо фото для train/validation/test split')
-
-        train_base, val_base, test_base = random_split(
-            full_ds, [train_size, val_size, test_size]
-        )
+        full_ds  = BirdDataset(db_url, settings.photos_dir, sample_fraction=sample_fraction)
+        train_base, val_base, test_base = _stratified_split(full_ds, val_split, test_split)
         train_ds = TransformedSubset(train_base, train_transform)
         val_ds = TransformedSubset(val_base, val_transform)
         test_ds = TransformedSubset(test_base, val_transform)
+        eval_test_ds = EvaluationSubset(test_base, val_transform)
 
-        # num_workers=0 для CPU щоб не було overhead на малих датасетах
-        nw = 0 if device_str == 'cpu' else 4
+        # Keep workers disabled under Docker Desktop to avoid small /dev/shm bus errors.
+        nw = 0
         train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,  num_workers=nw)
         val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False, num_workers=nw)
         test_loader  = DataLoader(test_ds,  batch_size=batch_size, shuffle=False, num_workers=nw)
+        eval_test_loader = DataLoader(eval_test_ds, batch_size=batch_size, shuffle=False, num_workers=nw)
 
         # Модель
         model = timm.create_model(
@@ -383,6 +611,9 @@ async def run_training(
         model_path   = os.path.join(settings.models_dir, f'model_{ts}.pth')
         mapping_path = os.path.join(settings.models_dir, f'mapping_{ts}.pth')
         charts_path  = os.path.join(settings.models_dir, f'charts_{ts}.png')
+        confusion_path = os.path.join(settings.models_dir, f'confusion_{ts}.csv')
+        per_class_path = os.path.join(settings.models_dir, f'per_class_{ts}.csv')
+        predictions_path = os.path.join(settings.models_dir, f'predictions_{ts}.csv')
         torch.save(full_ds.idx_to_species, mapping_path)
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
@@ -465,7 +696,10 @@ async def run_training(
 
         _save_charts(history, charts_path)
         model.load_state_dict(torch.load(model_path, map_location=device))
-        test_metrics = _evaluate_model(model, test_loader, criterion, device, full_ds.num_classes)
+        test_metrics = _save_detailed_evaluation(
+            model, eval_test_loader, criterion, device, full_ds, db_url,
+            confusion_path, per_class_path, predictions_path,
+        )
         logger.info(
             f'[run {run_id}] Test metrics: loss={test_metrics["loss"]:.4f} '
             f'acc={test_metrics["accuracy"]:.4f} f1={test_metrics["f1"]:.4f}'
@@ -473,6 +707,11 @@ async def run_training(
         _finish_run(
             db_url, run_id, best_val_acc, best_epoch, model_path, mapping_path,
             charts_path, stopped_early, test_metrics,
+            {
+                'confusion_path': confusion_path,
+                'per_class_metrics_path': per_class_path,
+                'predictions_path': predictions_path,
+            },
         )
         logger.info(f'[run {run_id}] Done. Best acc={best_val_acc:.4f} (epoch {best_epoch})')
 

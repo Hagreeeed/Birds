@@ -48,6 +48,7 @@ def _start_training(device_str: str, body: TrainRequest) -> TrainStartResponse:
         test_split=body.test_split,
         image_size=body.image_size,
         augment=body.augment,
+        sample_fraction=body.sample_fraction,
         early_stopping_patience=body.early_stopping_patience,
     )
 
@@ -63,6 +64,7 @@ def _start_training(device_str: str, body: TrainRequest) -> TrainStartResponse:
             test_split=body.test_split,
             image_size=body.image_size,
             augment=body.augment,
+            sample_fraction=body.sample_fraction,
             early_stopping_patience=body.early_stopping_patience,
             early_stopping_min_delta=body.early_stopping_min_delta,
         )
