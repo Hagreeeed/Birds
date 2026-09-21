@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     # App
     app_env:   str = 'production'
     log_level: str = 'info'
+    prediction_run_ids: str = '9,10'
+    prediction_low_confidence_threshold: float = 0.60
+    prediction_disagreement_margin: float = 0.10
 
     @property
     def db_url(self) -> str:

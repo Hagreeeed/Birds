@@ -20,20 +20,23 @@ Current best practical model is `run_id=10`:
   - `models/per_class_20260518_074632.csv`
   - `models/predictions_20260518_074632.csv`
 
-For laptop restoration, read `LAPTOP_AGENT_SETUP.md`. Git does not include `dataset/`, `models/`, `backups/`, or local `trainer/.env`; copy those manually. Create a fresh DB dump as `backups/birds_latest.dump` before transferring.
+Git does not include `dataset/`, `models/`, `backups/`, or local `trainer/.env`; copy those manually when moving the project. Create a fresh DB dump as `backups/birds_latest.dump` before transferring.
 
 ## Project Shape
 
-The repo contains two Dockerized services plus Postgres:
+The repo contains four app services plus Postgres:
 
 - `dataset-parser/parser/` - parser/downloader service. It has already populated the database and downloaded images into `dataset/`.
 - `trainer/` - FastAPI service for model training on CPU/GPU.
+- `birds-backend/` - Spring Boot API used by the mobile client.
+- `birds-mobile/` - Expo React Native client. It runs outside Compose.
 - `db` - Postgres 16 service initialized from `init.sql`.
 
 Important root files:
 
-- `docker-compose.yml` - starts `db`, `parser`, `trainer-cpu`, `trainer-gpu`.
+- `docker-compose.yml` - starts `db`, `parser`, `trainer-cpu`, `trainer-gpu`, and `birds-backend`.
 - `init.sql` - database schema for observations/photos/species/training runs.
+- `APP_CONTEXT.md` - mobile/backend entrypoint, startup commands, and app API notes.
 - `dataset/` - local image folders mounted into containers as `/app/dataset`.
 - `models/` - saved model artifacts mounted into containers as `/app/models`.
 - `trainer/.env` - local env file used by trainer compose services.
@@ -55,6 +58,7 @@ Endpoints:
 - `GET http://localhost:8001/api/v1/train/status/{run_id}`
 - `GET http://localhost:8001/api/v1/train/runs`
 - `POST http://localhost:8001/api/v1/predict`
+- `POST http://localhost:8001/api/v1/predict/dual`
 
 Swagger UI:
 
@@ -217,6 +221,45 @@ Files:
 - service: `trainer/app/services/predictor.py`
 - schemas: `trainer/app/schemas/predict.py`
 
+## Dual Prediction Endpoint
+
+`POST /api/v1/predict/dual` accepts the same multipart image field as the
+single-model endpoint. It evaluates configured completed runs, defaulting to
+`run_id=10` and `run_id=9`, and is the inference boundary used by the Spring
+backend.
+
+The dual response hides model paths and returns:
+
+- `runs` - per-model top-k lists;
+- `winner` - the top prediction with the highest probability;
+- `alternatives` - deduplicated candidate list;
+- `decision.status` and `decision.reason`;
+- `thresholds` used for the decision.
+
+Defaults come from trainer settings/env:
+
+- `PREDICTION_RUN_IDS=10,9`
+- `PREDICTION_LOW_CONFIDENCE_THRESHOLD=0.60`
+- `PREDICTION_DISAGREEMENT_MARGIN=0.10`
+
+An old `trainer-cpu` image will not have this route. Rebuild it after pulling
+AI code changes:
+
+```bash
+docker compose up -d --build trainer-cpu
+```
+
+## Mobile And App Backend
+
+The app-facing context lives in `APP_CONTEXT.md`. The important boundary is:
+
+- Expo calls Spring only.
+- Spring calls `/api/v1/predict/dual` and reads bird metadata from Postgres.
+- Search and recognition stay public.
+- JWT is required for history and saved uncertain-result selections.
+- Spring Flyway migrations create `app_users`, `refresh_tokens`,
+  `recognition_history`, legacy `search_history`, and `species_view_history`.
+
 ## Known Issues / Next Fixes
 
 1. Move training execution off the FastAPI event loop.
@@ -236,9 +279,6 @@ Files:
    - The running CPU container was hot-patched after Docker build timeout.
    - Do a clean rebuild when network is stable.
 
-5. `docker-compose.yml` has obsolete `version: '3.8'`.
-   - Docker Compose warns about it. It is not breaking anything.
-
 ## Common Commands
 
 Start database:
@@ -257,6 +297,12 @@ Rebuild CPU trainer:
 
 ```bash
 docker compose up -d --build trainer-cpu
+```
+
+Start app backend after trainer rebuild:
+
+```bash
+docker compose up -d --build birds-backend
 ```
 
 Clear stale running runs:

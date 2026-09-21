@@ -24,6 +24,7 @@ share/python-wheels/
 MANIFEST
 
 # Environment
+.env
 .venv
 venv/
 venv.bak/
@@ -31,6 +32,7 @@ trainer/.env
 
 # Data and Models
 dataset/
+dataset-preview/
 models/
 backups/
 
@@ -45,3 +47,14 @@ Thumbs.db
 # Project specifics
 postgres_data/
 trainer_cache/
+birds-mobile/node_modules/
+birds-mobile/.expo/
+birds-mobile/dist/
+birds-backend/target/
+
+# Local review and generated artifacts
+tmp/
+files/
+*.orig
+removed-photos-*.tsv
+deleted-photo-db-backup-*.tsv

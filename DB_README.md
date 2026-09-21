@@ -78,6 +78,26 @@ conn = psycopg2.connect(host='localhost', port=5432, dbname='birds', user='birds
 | `downloaded` | BOOLEAN | TRUE = завантажено |
 | `downloaded_at` | TIMESTAMP | Коли завантажено |
 
+### App tables — авторизація та історія
+
+Spring backend створює app-таблиці через Flyway. Вони живуть у тій самій
+Postgres БД, але не змінюють джерело bird metadata: `species`, `observations`
+і `photos` лишаються каталогом для parser/trainer/app.
+
+| Таблиця | Призначення |
+|---------|-------------|
+| `app_users` | email/password користувачі для історії |
+| `refresh_tokens` | hashed refresh tokens з ротацією і revoke timestamp |
+| `recognition_history` | thumbnail, winner/selected species, confidence, AI JSON snapshot, model run ids |
+| `search_history` | legacy-таблиця старих пошукових записів; нові пошуки сюди не додаються |
+| `species_view_history` | конкретні види, картки яких відкрив користувач |
+
+`recognition_history.thumbnail` містить зменшену JPEG-копію. Оригінальне
+користувацьке фото backend не зберігає.
+
+`recognition_history.ai_snapshot` має тип `JSONB`; це повна відповідь dual
+inference на момент збереження історії.
+
 ---
 
 ## Корисні запити
@@ -155,3 +175,14 @@ sudo docker compose down -v
 # Перевірити статус
 sudo docker compose ps
 ```
+
+### App backend і mobile
+
+Backend піднімається в Compose та використовує ту саму БД:
+
+```bash
+docker compose up -d --build trainer-cpu birds-backend
+```
+
+Backend API доступний на `http://localhost:8080`. Mobile клієнт запускається
+окремо з `birds-mobile/`; його base URL задає `EXPO_PUBLIC_API_URL`.

@@ -1,0 +1,29 @@
+{
+  "expo": {
+    "name": "Birds",
+    "slug": "birds-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Дозвольте обрати фото птаха для розпізнавання.",
+          "cameraPermission": "Дозвольте зробити фото птаха для розпізнавання."
+        }
+      ],
+      "expo-secure-store",
+      "expo-asset",
+      "expo-font",
+      "expo-status-bar"
+    ],
+    "android": {
+      "package": "ua.birds.mobile",
+      "softwareKeyboardLayoutMode": "resize"
+    },
+    "ios": {
+      "bundleIdentifier": "ua.birds.mobile"
+    }
+  }
+}

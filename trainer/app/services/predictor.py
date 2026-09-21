@@ -83,7 +83,6 @@ def _load_model(run_id: int, model_name: str, model_path: str, mapping_path: str
     model.to(device)
     model.eval()
 
-    _model_cache.clear()
     _model_cache[cache_key] = (model, idx_to_species)
     logger.info('[run %s] Prediction model loaded from %s', run_id, model_path)
     return model, idx_to_species
@@ -145,4 +144,106 @@ def predict_image(image_bytes: bytes, top_k: int = 5, run_id: int | None = None)
         'mapping_path': mapping_path,
         'image_size': image_size,
         'predictions': predictions,
+    }
+
+
+def _configured_run_ids() -> list[int]:
+    settings = get_settings()
+    try:
+        run_ids = [int(value.strip()) for value in settings.prediction_run_ids.split(',') if value.strip()]
+    except ValueError as e:
+        raise ValueError('PREDICTION_RUN_IDS має містити числові run id') from e
+
+    if len(run_ids) < 2:
+        raise ValueError('Для dual predict потрібно щонайменше два run id')
+    return run_ids
+
+
+def _public_run(prediction: dict) -> dict:
+    return {
+        'run_id': prediction['run_id'],
+        'image_size': prediction['image_size'],
+        'predictions': prediction['predictions'],
+    }
+
+
+def _dedupe_alternatives(runs: list[dict], limit: int) -> list[dict]:
+    by_species = {}
+    for run in runs:
+        for prediction in run['predictions']:
+            previous = by_species.get(prediction['species_id'])
+            if previous is None or prediction['probability'] > previous['probability']:
+                by_species[prediction['species_id']] = prediction
+    return sorted(
+        by_species.values(),
+        key=lambda prediction: prediction['probability'],
+        reverse=True,
+    )[:limit]
+
+
+def _primary_alternatives(primary_run: dict, support_run: dict, limit: int) -> list[dict]:
+    result = []
+    seen_species = set()
+    candidates = primary_run['predictions'][:2] + support_run['predictions']
+    for prediction in candidates:
+        species_id = prediction['species_id']
+        if species_id in seen_species:
+            continue
+        seen_species.add(species_id)
+        result.append(prediction)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def predict_dual_image(image_bytes: bytes, top_k: int = 5) -> dict:
+    settings = get_settings()
+    runs = [
+        predict_image(image_bytes=image_bytes, top_k=top_k, run_id=run_id)
+        for run_id in _configured_run_ids()
+    ]
+    primary_run, support_run = runs[:2]
+    primary_predictions = primary_run['predictions']
+    support_predictions = support_run['predictions']
+    if not primary_predictions:
+        raise ValueError('Основна модель не повернула прогнозів')
+
+    winner = primary_predictions[0]
+    primary_runner_up = primary_predictions[1] if len(primary_predictions) > 1 else None
+    support_winner = support_predictions[0] if support_predictions else None
+    primary_score_gap = (
+        winner['probability'] - primary_runner_up['probability']
+        if primary_runner_up
+        else winner['probability']
+    )
+    support_confirms = (
+        support_winner is not None
+        and support_winner['species_id'] == winner['species_id']
+    )
+
+    if winner['probability'] < settings.prediction_low_confidence_threshold:
+        status = 'uncertain'
+        reason = 'low_confidence'
+    elif primary_runner_up and primary_score_gap < settings.prediction_disagreement_margin:
+        status = 'uncertain'
+        reason = 'close_primary_scores'
+    elif support_winner and not support_confirms:
+        status = 'uncertain'
+        reason = 'support_disagreement'
+    else:
+        status = 'confident'
+        reason = 'primary_supported' if support_confirms else 'primary_probability'
+
+    return {
+        'runs': [_public_run(run) for run in runs],
+        'winner': winner,
+        'alternatives': _primary_alternatives(primary_run, support_run, top_k),
+        'decision': {
+            'status': status,
+            'reason': reason,
+        },
+        'thresholds': {
+            'low_confidence': settings.prediction_low_confidence_threshold,
+            'disagreement_margin': settings.prediction_disagreement_margin,
+        },
     }
